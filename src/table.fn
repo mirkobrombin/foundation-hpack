@@ -1,0 +1,199 @@
+package hpack
+
+import octets
+import std.concurrent
+import vec
+
+// A header field.
+@concurrent.Transferable()
+struct Field {
+    // Holds the name, which is in small letters in HTTP/2.
+    Name octets.Octets
+    // Holds the value.
+    Value octets.Octets
+    // Tells that the value must not be kept by anybody on the way, as for
+    // passwords.
+    IsSecret bool
+
+    // Returns another one with the same contents.
+    fn Copy(self) Field {
+        Field {
+            Name = self.Name.Copy()
+            Value = self.Value.Copy()
+            IsSecret = self.IsSecret
+        }
+    }
+}
+
+// Makes a field out of texts.
+fn Text(name String, value String) Field {
+    Field {
+        Name = octets.FromText(name)
+        Value = octets.FromText(value)
+        IsSecret = false
+    }
+}
+
+// Fields with numbers. The newest are at the end.
+struct table {
+    bytes octets.Octets
+    // Holds for each field where it starts, where the value starts, where it
+    // ends, and a hash of both.
+    marks vec.Words
+    // Counts the fields at the start that are gone.
+    gone usize
+    size usize
+    limit usize
+
+    fn len(self) usize {
+        self.marks.Len() / 4 - self.gone
+    }
+
+    fn mark(self, index usize, part usize) usize {
+        usize.From(self.marks.At((self.gone + index) * 4 + part))
+    }
+
+    fn name(self, index usize) octets.Octets {
+        self.bytes.Part(self.mark(index, 0), self.mark(index, 1))
+    }
+
+    fn value(self, index usize) octets.Octets {
+        self.bytes.Part(self.mark(index, 1), self.mark(index, 2))
+    }
+
+    // Puts a field in, and drops old ones until there is room. One that is
+    // larger than all of the room empties the table.
+    fn add(&self, name octets.Octets, value octets.Octets) void {
+        const size = name.Len() + value.Len() + 32
+        self.shrink(size)
+        if size > self.limit {
+            return
+        }
+        const start = self.bytes.Len()
+        self.bytes.Add(name)
+        self.marks.Push(u64.From(start))
+        self.marks.Push(u64.From(self.bytes.Len()))
+        self.bytes.Add(value)
+        self.marks.Push(u64.From(self.bytes.Len()))
+        self.marks.Push(hashOf(name, value))
+        self.size += size
+    }
+
+    fn addText(&self, name String, value String) void {
+        self.add(octets.FromText(name), octets.FromText(value))
+    }
+
+    // Drops old fields until as many bytes have room.
+    fn shrink(&self, room usize) void {
+        while self.len() > 0 && self.size + room > self.limit {
+            const start = self.mark(0, 0)
+            const end = self.mark(0, 2)
+            self.size -= end - start + 32
+            self.gone += 1
+        }
+        self.tidy()
+    }
+
+    // Gives back the room of fields that are gone, now and then.
+    fn tidy(&self) void {
+        const count = self.len()
+        if self.gone < 64 || self.gone < count {
+            return
+        }
+        const end = self.bytes.Len()
+        var start = end
+        if count > 0 {
+            start = self.mark(0, 0)
+        }
+        self.bytes = self.bytes.Part(start, end)
+        var marks = vec.NewWords()
+        var at = self.gone * 4
+        while at < self.marks.Len() {
+            const old = self.marks.At(at)
+            const moved = u64.From(start)
+            const isHash = at % 4 == 3
+            marks.Push(old if isHash else old - moved)
+            at += 1
+        }
+        self.marks = marks
+        self.gone = 0
+    }
+
+    // Returns the newest field with the same name and value, plus one, or
+    // zero.
+    fn find(self, name octets.Octets, value octets.Octets) usize {
+        const hash = hashOf(name, value)
+        var at = self.len()
+        while at > 0 {
+            if self.marks.At((self.gone + at - 1) * 4 + 3) == hash {
+                if self.holds(at - 1, name, value) return at
+            }
+            at -= 1
+        }
+        0
+    }
+
+    fn holds(
+        self,
+        index usize,
+        name octets.Octets,
+        value octets.Octets
+    ) bool {
+        const start = self.mark(index, 0)
+        const middle = self.mark(index, 1)
+        if middle - start != name.Len() return false
+        if self.mark(index, 2) - middle != value.Len() return false
+        self.bytes.Holds(name, start) && self.bytes.Holds(value, middle)
+    }
+
+    // Returns the newest field with the same name, plus one, or zero.
+    fn findName(self, name octets.Octets) usize {
+        var at = self.len()
+        while at > 0 {
+            const start = self.mark(at - 1, 0)
+            const size = self.mark(at - 1, 1) - start
+            if size == name.Len() && self.bytes.Holds(name, start) return at
+            at -= 1
+        }
+        0
+    }
+}
+
+fn newTable(limit usize) table {
+    table {
+        bytes = octets.New()
+        marks = vec.NewWords()
+        gone = 0
+        size = 0
+        limit = limit
+    }
+}
+
+// Returns the fields that both sides know from the start.
+fn newStatic() table {
+    var out = newTable(65536)
+    addStatic(&out)
+    out
+}
+
+fn hashOf(name octets.Octets, value octets.Octets) u64 {
+    partHash(partHash(17, name), value)
+}
+
+fn partHash(start u64, data octets.Octets) u64 {
+    var out = start
+    var at usize = 0
+    while data.Len() - at >= 8 {
+        out = stir(out ^ data.Little(at, 8))
+        at += 8
+    }
+    stir(out ^ data.Little(at, data.Len() - at) ^ u64.From(data.Len()))
+}
+
+// Mixes both halves with numbers that keep the products within 64 bits.
+fn stir(value u64) u64 {
+    const low = (value & 0xFFFFFFFF) * 2654435769
+    const high = (value >> 32) * 3266489917
+    const out = low ^ (high >> 17) ^ ((high & 0xFFFFFFFF) << 32)
+    out ^ (out >> 29)
+}

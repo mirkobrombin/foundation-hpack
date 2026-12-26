@@ -1,0 +1,251 @@
+package hpack
+
+import octets
+import std.fs
+import std.text
+import vec
+
+fn bytes(hex String) octets.Octets {
+    const out = octets.FromHex(hex) else {
+        panic("no digits")
+    }
+    out
+}
+
+fn good($result Result<vec.Vec<Field>, String>) vec.Vec<Field> {
+    const out = result else reason {
+        panic(reason)
+    }
+    out
+}
+
+fn faultOf($result Result<vec.Vec<Field>, String>) String {
+    const out = result else reason {
+        return reason
+    }
+    discard out
+    ""
+}
+
+fn listOf(fields vec.Vec<Field>) String {
+    var out = octets.New()
+    fields.Each(fn(at usize, one Field) void capture(&out) {
+        out.Add(one.Name)
+        out.AddText("\t")
+        out.Add(one.Value)
+        out.AddText("\n")
+    })
+    const words = out.Text() else {
+        return "no text"
+    }
+    words
+}
+
+fn cut(value String, start u64, end u64) String {
+    const out = text.Slice(value, start, end) else {
+        panic("a place out of the text")
+    }
+    out
+}
+
+// What is read from the cases.
+struct story {
+    decoder Decoder
+    encoder Encoder
+    reader Decoder
+    block octets.Octets
+    fields vec.Vec<Field>
+    count i32
+
+    // Compares the last block with the fields that belong to it, and writes
+    // them again.
+    fn check(&self) void {
+        if self.block.IsEmpty() {
+            return
+        }
+        const want = listOf(self.fields)
+        expect(listOf(good($self.decoder.Read(self.block, 65536))) == want)
+        const mine = self.encoder.Write(self.fields)
+        expect(listOf(good($self.reader.Read(mine, 65536))) == want)
+        self.count += 1
+        self.block = octets.New()
+        self.fields = vec.New<Field>()
+    }
+
+    fn take(&self, line String) void {
+        const kind = cut(line, 0, 1)
+        if kind != "H" {
+            self.check()
+        }
+        if kind == "S" {
+            self.decoder = NewDecoder(4096)
+            self.encoder = NewEncoder()
+            self.reader = NewDecoder(4096)
+            return
+        }
+        const rest = cut(line, 2, text.ByteLen(line))
+        if kind == "T" {
+            const size = sizeIn(rest)
+            self.decoder.Allow(size)
+            self.reader.Allow(size)
+            self.encoder.Resize(size)
+        }
+        if kind == "B" {
+            self.block = bytes(rest)
+        }
+        if kind == "H" {
+            const tab = text.Find(rest, "\t") else {
+                panic("no value")
+            }
+            const value = cut(rest, tab + 1, text.ByteLen(rest))
+            self.fields.Push(Text(cut(rest, 0, tab), value))
+        }
+    }
+}
+
+fn sizeIn(words String) usize {
+    const data = octets.FromText(words)
+    var out usize = 0
+    var at usize = 0
+    while at < data.Len() {
+        out = out * 10 + usize.From(data.At(at) - 48)
+        at += 1
+    }
+    out
+}
+
+test "blocks of other programs are read" {
+    const all = fs.ReadTextSync("testdata/cases.txt", 1000000) else {
+        panic("no cases")
+    }
+    var story = story {
+        decoder = NewDecoder(4096)
+        encoder = NewEncoder()
+        reader = NewDecoder(4096)
+        block = octets.New()
+        fields = vec.New<Field>()
+        count = 0
+    }
+    const data = octets.FromText(all)
+    var at usize = 0
+    while at < data.Len() {
+        const end = data.Find(10, at) else {
+            break
+        }
+        const line = data.Part(at, end).Text() else {
+            panic("no text")
+        }
+        story.take(line)
+        at = end + 1
+    }
+    story.check()
+    expect(story.count == 125)
+}
+
+test "the examples of the standard are written" {
+    // These are C.4.1 to C.4.3 of RFC 7541.
+    var encoder = NewEncoder()
+    var fields = vec.New<Field>()
+    fields.Push(Text(":method", "GET"))
+    fields.Push(Text(":scheme", "http"))
+    fields.Push(Text(":path", "/"))
+    fields.Push(Text(":authority", "www.example.com"))
+    expect(encoder.Write(fields).Hex() ==
+        "828684418cf1e3c2e5f23a6ba0ab90f4ff")
+    fields.Push(Text("cache-control", "no-cache"))
+    expect(encoder.Write(fields).Hex() == "828684be5886a8eb10649cbf")
+}
+
+test "every byte has a code" {
+    const huffman = newHuffman()
+    var data = octets.New()
+    var at u64 = 0
+    while at < 512 {
+        data.Push((at * 37) % 256)
+        at += 1
+    }
+    var code = octets.New()
+    huffman.write(data, &code)
+    expect(code.Len() == huffman.count(data))
+    const back = huffman.read(code) else {
+        panic("the code is wrong")
+    }
+    expect(back.Equal(data))
+}
+
+test "wrong codes are refused" {
+    const huffman = newHuffman()
+    // Eight bits to fill up, the end itself, and zeros to fill up.
+    for hex in ["ff", "ffffffff", "1fff", "18"] {
+        expect(huffman.read(bytes(hex)).IsNone())
+    }
+    expect(huffman.read(bytes("1f")).IsSome())
+}
+
+test "wrong blocks are refused" {
+    for hex in ["80", "be", "ff80808080808080", "ffffffffff0f", "40", "4001",
+        "400161", "40016103", "823f00", "3fe21f", "008161", "00"] {
+        var decoder = NewDecoder(4096)
+        expect(faultOf($decoder.Read(bytes(hex), 1000)) != "")
+    }
+    var decoder = NewDecoder(4096)
+    expect(faultOf($decoder.Read(bytes("82"), 41)) ==
+        "the header is larger than allowed")
+    expect(faultOf($decoder.Read(bytes("82"), 42)) == "")
+}
+
+test "a smaller table must be answered" {
+    var decoder = NewDecoder(4096)
+    decoder.Allow(100)
+    expect(faultOf($decoder.Read(bytes("82"), 1000)) ==
+        "the table was not made smaller")
+    decoder = NewDecoder(4096)
+    var encoder = NewEncoder()
+    decoder.Allow(0)
+    decoder.Allow(200)
+    encoder.Resize(0)
+    encoder.Resize(200)
+    var fields = vec.New<Field>()
+    fields.Push(Text("a", "b"))
+    const block = encoder.Write(fields)
+    expect(block.Hex() == "203fa901400161" + "0162")
+    expect(listOf(good($decoder.Read(block, 1000))) == "a\tb\n")
+}
+
+test "secrets are not kept" {
+    var encoder = NewEncoder()
+    var fields = vec.New<Field>()
+    var one = Text("authorization", "Basic xyz")
+    one.IsSecret = true
+    fields.Push($one)
+    const block = encoder.Write(fields)
+    expect(block.At(0) == 31 && encoder.table.len() == 0)
+    var decoder = NewDecoder(4096)
+    const got = good($decoder.Read(block, 1000))
+    const first = got.At(0, fn(one Field) Field {
+        one.Copy()
+    }) else {
+        panic("no field")
+    }
+    expect(first.IsSecret)
+}
+
+test "old fields go away" {
+    var table = newTable(100)
+    table.addText("a", "1")
+    table.addText("b", "2")
+    table.addText("c", "3")
+    expect(table.len() == 2 && table.size == 68)
+    expect(table.findName(octets.FromText("a")) == 0)
+    expect(table.find(octets.FromText("c"), octets.FromText("3")) == 2)
+    var at = 0
+    while at < 1000 {
+        table.addText("d", "4")
+        at += 1
+    }
+    expect(table.len() == 2 && table.bytes.Len() < 300)
+    table.addText("a very long name for a field that does not fit", text.Copy(
+            "and a very long value that does not fit either into the table"
+        ))
+    expect(table.len() == 0)
+}

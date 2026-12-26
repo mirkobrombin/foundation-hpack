@@ -1,0 +1,158 @@
+package hpack
+
+import octets
+import vec
+
+// Writes the header blocks of one direction of a connection. They must be
+// sent in the order in which they were written.
+struct Encoder {
+    known table
+    table table
+    huffman huffman
+    // Holds the smallest size since the last block, when it has changed.
+    smallest Option<usize>
+}
+
+// Makes an encoder with a table of 4096 bytes, as every side has room for.
+fn NewEncoder() Encoder {
+    Encoder {
+        known = newStatic()
+        table = newTable(4096)
+        huffman = newHuffman()
+        smallest = .None
+    }
+}
+
+// How a field without a number is to be treated: kept, not kept, or never to
+// be kept by anybody.
+enum way {
+    Kept
+    Passing
+    Secret
+}
+
+methods Encoder {
+    // Sets the size of the table. The other side must allow it, and hears of
+    // it in the next block.
+    fn Resize(&self, size usize) void {
+        if size == self.table.limit {
+            return
+        }
+        var least = size
+        match self.smallest {
+            Some(before): {
+                if before < least {
+                    least = before
+                }
+            }
+            None: {}
+        }
+        self.smallest = .Some(least)
+        self.table.limit = size
+        self.table.shrink(0)
+    }
+
+    // Writes a header.
+    fn Write(&self, fields vec.Vec<Field>) octets.Octets {
+        var out = octets.New()
+        const changed = replace self.smallest with .None
+        match changed {
+            Some(least): {
+                if least < self.table.limit {
+                    putNumber(&out, 32, 31, u64.From(least))
+                }
+                putNumber(&out, 32, 31, u64.From(self.table.limit))
+            }
+            None: {}
+        }
+        fields.Each(fn(at usize, one Field) void capture(&self, &out) {
+            self.put(&out, one)
+        })
+        out
+    }
+
+    fn put(&self, &out octets.Octets, one Field) void {
+        if one.IsSecret {
+            self.putNew(&out, one, .Secret)
+            return
+        }
+        const known = self.known.find(one.Name, one.Value)
+        if known > 0 {
+            putNumber(&out, 128, 127, u64.From(known))
+            return
+        }
+        const mine = self.table.find(one.Name, one.Value)
+        if mine > 0 {
+            putNumber(&out, 128, 127, self.numberOf(mine))
+            return
+        }
+        const size = one.Name.Len() + one.Value.Len() + 32
+        if isFleeting(one.Name) || size > self.table.limit * 3 / 4 {
+            self.putNew(&out, one, .Passing)
+            return
+        }
+        self.putNew(&out, one, .Kept)
+        self.table.add(one.Name, one.Value)
+    }
+
+    // Returns the number of a field of the own table, whose newest one comes
+    // right after those that everybody knows.
+    fn numberOf(self, place usize) u64 {
+        u64.From(self.known.len() + self.table.len() - place + 1)
+    }
+
+    fn putNew(&self, &out octets.Octets, one Field, way way) void {
+        var name = u64.From(self.firstName(one.Name))
+        if name == 0 {
+            const mine = self.table.findName(one.Name)
+            if mine > 0 {
+                name = self.numberOf(mine)
+            }
+        }
+        match way {
+            Kept: putNumber(&out, 64, 63, name)
+            Passing: putNumber(&out, 0, 15, name)
+            Secret: putNumber(&out, 16, 15, name)
+        }
+        if name == 0 {
+            self.putWords(&out, one.Name)
+        }
+        self.putWords(&out, one.Value)
+    }
+
+    fn firstName(self, name octets.Octets) usize {
+        self.known.findName(name)
+    }
+
+    fn putWords(self, &out octets.Octets, data octets.Octets) void {
+        const size = self.huffman.count(data)
+        if size < data.Len() {
+            putNumber(&out, 128, 127, u64.From(size))
+            self.huffman.write(data, &out)
+            return
+        }
+        putNumber(&out, 0, 127, u64.From(data.Len()))
+        out.Add(data)
+    }
+}
+
+// Tells whether the value of a field is most likely another one next time.
+fn isFleeting(name octets.Octets) bool {
+    const word = name.Text() else {
+        return false
+    }
+    if word == ":path" || word == "content-length" return true
+    if word == "age" || word == "etag" || word == "location" return true
+    if word == "if-modified-since" || word == "if-none-match" return true
+    word == "set-cookie"
+}
+
+// Writes a number whose first bits go into a byte with a mark.
+fn putNumber(&out octets.Octets, mark u64, most u64, value u64) void {
+    if value < most {
+        out.Push(mark + value)
+        return
+    }
+    out.Push(mark + most)
+    out.PushVarint(value - most)
+}

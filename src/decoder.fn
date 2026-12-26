@@ -1,0 +1,189 @@
+package hpack
+
+import octets
+import std.text
+import vec
+
+// Reads the header blocks of one direction of a connection. All of them must
+// go through it, in their order.
+struct Decoder {
+    known table
+    table table
+    huffman huffman
+    allowed usize
+}
+
+// Makes a decoder. The number is the size of the table that the other side
+// was allowed, which is 4096 as long as nothing else was said.
+fn NewDecoder(size usize) Decoder {
+    Decoder {
+        known = newStatic()
+        table = newTable(size)
+        huffman = newHuffman()
+        allowed = size
+    }
+}
+
+// Where a decoder is within a block.
+struct place {
+    data octets.Octets
+    at usize
+    fault String
+
+    fn isOver(self) bool {
+        self.fault != "" || self.at >= self.data.Len()
+    }
+
+    fn byte(&self) u64 {
+        if self.isOver() {
+            self.fail("the block ends too early")
+            return 0
+        }
+        self.at += 1
+        self.data.At(self.at - 1)
+    }
+
+    // Keeps the first fault, as the others come from it.
+    fn fail(&self, reason String) void {
+        if self.fault == "" {
+            self.fault = text.Copy(reason)
+        }
+    }
+
+    // Reads a number whose first bits are in a byte that was read already.
+    fn number(&self, first u64, most u64) u64 {
+        var out = first & most
+        if out < most return out
+        var shift u64 = 0
+        while shift < 35 {
+            const byte = self.byte()
+            out += (byte & 127) << shift
+            if byte < 128 {
+                if out > 4294967295 {
+                    self.fail("a number is too large")
+                }
+                return out
+            }
+            shift += 7
+        }
+        self.fail("a number is too large")
+        0
+    }
+}
+
+methods Decoder {
+    // Sets the size of the table that the other side is allowed from now on.
+    // The other side answers in its next block, as far as it has to.
+    fn Allow(&self, size usize) void {
+        self.allowed = size
+    }
+
+    // Reads a whole block. The limit bounds the names and values together,
+    // with 32 bytes more for each field, as HTTP counts them. After an error,
+    // which tells the reason, the connection cannot go on.
+    fn Read(
+        &self,
+        block octets.Octets,
+        limit usize
+    ) Result<vec.Vec<Field>, String> {
+        var from = place { data = block.Copy() at = 0 fault = "" }
+        var out = vec.New<Field>()
+        var size usize = 0
+        while !from.isOver() {
+            const first = from.byte()
+            if first >= 32 && first < 64 {
+                self.resize(&from, first, out.Len())
+                continue
+            }
+            const field = self.field(&from, first)
+            size += field.Name.Len() + field.Value.Len() + 32
+            if size > limit {
+                from.fail("the header is larger than allowed")
+            }
+            out.Push($field)
+        }
+        if from.fault == "" && self.table.limit > self.allowed {
+            from.fail("the table was not made smaller")
+        }
+        if from.fault != "" return .Err(text.Copy(from.fault))
+        .Ok(out)
+    }
+
+    fn resize(&self, &from place, first u64, count usize) void {
+        const size = usize.From(from.number(first, 31))
+        if count > 0 {
+            from.fail("the table changes within a header")
+        }
+        if size > self.allowed {
+            from.fail("the table is larger than allowed")
+        }
+        if from.fault == "" {
+            self.table.limit = size
+            self.table.shrink(0)
+        }
+    }
+
+    fn field(&self, &from place, first u64) Field {
+        if first >= 128 {
+            const whole = from.number(first, 127)
+            return self.indexed(&from, whole)
+        }
+        const isKept = first >= 64
+        const most u64 = 63 if isKept else 15
+        const index = from.number(first, most)
+        var name = octets.New()
+        if index == 0 {
+            name = self.words(&from)
+        } else {
+            const known = self.indexed(&from, index)
+            name = known.Name.Copy()
+        }
+        const value = self.words(&from)
+        if isKept && from.fault == "" {
+            self.table.add(name, value)
+        }
+        const isSecret = first >= 16 && first < 32
+        Field { Name = name Value = value IsSecret = isSecret }
+    }
+
+    // Returns a field from the tables.
+    fn indexed(self, &from place, index u64) Field {
+        const count = self.known.len()
+        const at = usize.From(index)
+        if from.fault == "" && at > 0 && at <= count {
+            return fieldAt(self.known, at - 1)
+        }
+        if from.fault != "" || at == 0 || at - count > self.table.len() {
+            from.fail("there is no such field")
+            return Text("", "")
+        }
+        fieldAt(self.table, self.table.len() - (at - count))
+    }
+
+    fn words(self, &from place) octets.Octets {
+        const first = from.byte()
+        const size = usize.From(from.number(first, 127))
+        if from.fault != "" return octets.New()
+        if size > from.data.Len() - from.at {
+            from.fail("the block ends too early")
+            return octets.New()
+        }
+        const start = from.at
+        from.at += size
+        const data = from.data.Part(start, from.at)
+        if first < 128 return data
+        const plain = self.huffman.read(data) else {
+            from.fail("the code of a text is wrong")
+            return octets.New()
+        }
+        plain
+    }
+}
+
+fn fieldAt(table table, index usize) Field {
+    Field {
+        Name = table.name(index)
+        Value = table.value(index)
+        IsSecret = false
+    }
+}

@@ -1,0 +1,174 @@
+package hpack
+
+import octets
+import vec
+
+// The code of RFC 7541, in which frequent characters are short. Codes of the
+// same size follow each other, so their sizes tell all of them.
+struct huffman {
+    // Holds the code and the size of each byte.
+    codes vec.Words
+    sizes vec.Words
+    // Holds for each eight bits the byte that they start with, or 256.
+    starts vec.Words
+    // Holds the bytes by the order of their codes.
+    order vec.Words
+    // Holds for each size the first code, the count of codes, and where they
+    // are in the order.
+    firsts vec.Words
+    counts vec.Words
+    places vec.Words
+}
+
+fn zeros(count usize) vec.Words {
+    var out = vec.NewWords()
+    out.Resize(count, 0)
+    out
+}
+
+fn newHuffman() huffman {
+    const known = octets.FromHex(codeSizes()) else {
+        panic("no digits")
+    }
+    var out = huffman {
+        codes = zeros(257)
+        sizes = zeros(257)
+        starts = vec.NewWords()
+        order = vec.NewWords()
+        firsts = zeros(31)
+        counts = zeros(31)
+        places = zeros(31)
+    }
+    out.starts.Resize(256, 256)
+    var code u64 = 0
+    var size usize = 1
+    while size < 31 {
+        code = code * 2
+        out.firsts.Set(size, code)
+        out.places.Set(size, u64.From(out.order.Len()))
+        var symbol usize = 0
+        while symbol < 257 {
+            if known.At(symbol) == u64.From(size) {
+                out.enter(symbol, size, code)
+                code += 1
+            }
+            symbol += 1
+        }
+        size += 1
+    }
+    out
+}
+
+methods huffman {
+    fn enter(&self, symbol usize, size usize, code u64) void {
+        self.codes.Set(symbol, code)
+        self.sizes.Set(symbol, u64.From(size))
+        self.counts.Set(size, self.counts.At(size) + 1)
+        self.order.Push(u64.From(symbol))
+        if size > 8 {
+            return
+        }
+        const one usize = 1
+        const room = one << (8 - size)
+        var at = usize.From(code) * room
+        const end = at + room
+        while at < end {
+            self.starts.Set(at, u64.From(symbol))
+            at += 1
+        }
+    }
+
+    // Counts the bytes that the code of some bytes takes.
+    fn count(self, data octets.Octets) usize {
+        var bits u64 = 0
+        var at usize = 0
+        while at < data.Len() {
+            bits += self.sizes.At(usize.From(data.At(at)))
+            at += 1
+        }
+        usize.From((bits + 7) / 8)
+    }
+
+    fn write(self, data octets.Octets, &out octets.Octets) void {
+        var held u64 = 0
+        var bits u64 = 0
+        var at usize = 0
+        while at < data.Len() {
+            const symbol = usize.From(data.At(at))
+            const size = self.sizes.At(symbol)
+            held = (held << size) | self.codes.At(symbol)
+            bits += size
+            while bits >= 8 {
+                bits -= 8
+                out.Push((held >> bits) & 255)
+            }
+            held = held & 255
+            at += 1
+        }
+        if bits > 0 {
+            // The rest is filled with ones.
+            const all u64 = 8
+            const room = all - bits
+            const one u64 = 1
+            out.Push(((held << room) | ((one << room) - 1)) & 255)
+        }
+    }
+
+    // Reads the code of some bytes. Returns nothing when it is wrong.
+    fn read(self, data octets.Octets) Option<octets.Octets> {
+        var out = octets.New()
+        var held u64 = 0
+        var bits u64 = 0
+        var at usize = 0
+        while true {
+            while bits < 32 && at < data.Len() {
+                held = (held << 8) | data.At(at)
+                bits += 8
+                at += 1
+            }
+            if bits < 8 && isFilling(held, bits) return .Some(out)
+            const found = self.next(held, bits)
+            const size = found / 512
+            // The end must not be there itself.
+            if size == 0 || size > bits || found % 512 == 256 return .None
+            out.Push(found % 512)
+            bits -= size
+            const one u64 = 1
+            held = held & ((one << bits) - 1)
+        }
+        .None
+    }
+
+    // Finds the first symbol. Returns it with 512 times its size, or zero.
+    fn next(self, held u64, bits u64) u64 {
+        const all u64 = 8
+        var early = held << 8
+        if bits >= 8 {
+            early = held >> (bits - 8)
+        } else {
+            early = held << (all - bits)
+        }
+        const start = self.starts.At(usize.From(early))
+        if start < 256 {
+            return start + self.sizes.At(usize.From(start)) * 512
+        }
+        var size usize = 9
+        while size < 31 && u64.From(size) <= bits {
+            const code = held >> (bits - u64.From(size))
+            const first = self.firsts.At(size)
+            if code >= first && code - first < self.counts.At(size) {
+                const place = self.places.At(size) + code - first
+                const symbol = self.order.At(usize.From(place))
+                return symbol + u64.From(size) * 512
+            }
+            size += 1
+        }
+        0
+    }
+}
+
+// Tells whether the last bits are only there to fill the byte.
+fn isFilling(held u64, bits u64) bool {
+    const one u64 = 1
+    held == (one << bits) - 1
+}

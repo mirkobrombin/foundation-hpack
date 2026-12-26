@@ -1,0 +1,81 @@
+package hpack
+
+// These tables come from RFC 7541. gen/main.py prints them.
+
+// Returns how many bits the code of each byte has, in hexadecimal,
+// and at last those of the end.
+fn codeSizes() String {
+    "0d171c1c1c1c1c1c1c181e1c1c1e1c1c1c1c1c1c1c1c1e1c1c1c1c1c1c1c1c1c06" +
+        "0a0a0c0d06080b0a0a080b080606060505050606060606060607080f060c0a0d06" +
+        "070707070707070707070707070707070707070707070807080d130d0e060f0506" +
+        "0506050606060507070606060506070605050607070707070f0b0e0d1c14161414" +
+        "161616171617171717171817181816171817171717151617161717181615141616" +
+        "1717151716161815161717151516151716171714161616171616171a1a14131617" +
+        "16191a1a1a1b1b1a181913151a1b1b1a1b1815151a1a1c1b1b1b14181415161515" +
+        "171616191918181a171a1b1a1a1b1b1b1b1b1c1b1b1b1b1b1a1e"
+}
+
+// Puts in the fields that everybody knows.
+fn addStatic(&table table) void {
+    table.addText(":authority", "")
+    table.addText(":method", "GET")
+    table.addText(":method", "POST")
+    table.addText(":path", "/")
+    table.addText(":path", "/index.html")
+    table.addText(":scheme", "http")
+    table.addText(":scheme", "https")
+    table.addText(":status", "200")
+    table.addText(":status", "204")
+    table.addText(":status", "206")
+    table.addText(":status", "304")
+    table.addText(":status", "400")
+    table.addText(":status", "404")
+    table.addText(":status", "500")
+    table.addText("accept-charset", "")
+    table.addText("accept-encoding", "gzip, deflate")
+    table.addText("accept-language", "")
+    table.addText("accept-ranges", "")
+    table.addText("accept", "")
+    table.addText("access-control-allow-origin", "")
+    table.addText("age", "")
+    table.addText("allow", "")
+    table.addText("authorization", "")
+    table.addText("cache-control", "")
+    table.addText("content-disposition", "")
+    table.addText("content-encoding", "")
+    table.addText("content-language", "")
+    table.addText("content-length", "")
+    table.addText("content-location", "")
+    table.addText("content-range", "")
+    table.addText("content-type", "")
+    table.addText("cookie", "")
+    table.addText("date", "")
+    table.addText("etag", "")
+    table.addText("expect", "")
+    table.addText("expires", "")
+    table.addText("from", "")
+    table.addText("host", "")
+    table.addText("if-match", "")
+    table.addText("if-modified-since", "")
+    table.addText("if-none-match", "")
+    table.addText("if-range", "")
+    table.addText("if-unmodified-since", "")
+    table.addText("last-modified", "")
+    table.addText("link", "")
+    table.addText("location", "")
+    table.addText("max-forwards", "")
+    table.addText("proxy-authenticate", "")
+    table.addText("proxy-authorization", "")
+    table.addText("range", "")
+    table.addText("referer", "")
+    table.addText("refresh", "")
+    table.addText("retry-after", "")
+    table.addText("server", "")
+    table.addText("set-cookie", "")
+    table.addText("strict-transport-security", "")
+    table.addText("transfer-encoding", "")
+    table.addText("user-agent", "")
+    table.addText("vary", "")
+    table.addText("via", "")
+    table.addText("www-authenticate", "")
+}
